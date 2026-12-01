@@ -38,109 +38,115 @@ export interface ProfileData {
   updated_at: string
 }
 
+const PROFILE_FETCH_TIMEOUT_MS = 12000
+const profileCache = new Map<string, ProfileData | null>()
+const profileRequests = new Map<string, Promise<ProfileData | null>>()
+const profileListeners = new Map<string, Set<(profile: ProfileData | null) => void>>()
+
+function publishProfile(userId: string, profile: ProfileData | null) {
+  profileCache.set(userId, profile)
+  profileListeners.get(userId)?.forEach((listener) => listener(profile))
+}
+
+function loadProfile(userId: string) {
+  const activeRequest = profileRequests.get(userId)
+  if (activeRequest) return activeRequest
+
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), PROFILE_FETCH_TIMEOUT_MS)
+  const request = Promise.resolve(supabase
+    .from('profiles')
+    .select('*')
+    .eq('user_id', userId)
+    .abortSignal(controller.signal)
+    .maybeSingle())
+    .then(({ data, error: err }) => {
+      if (err) throw err
+      const profile = data as ProfileData | null
+      publishProfile(userId, profile)
+      return profile
+    })
+    .finally(() => {
+      clearTimeout(timeoutId)
+      profileRequests.delete(userId)
+    })
+
+  profileRequests.set(userId, request)
+  return request
+}
+
 export function useProfile() {
   const { user } = useAuth()
+  const userId = user?.id as string | undefined
   const [profile, setProfile] = useState<ProfileData | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(Boolean(userId))
   const [error, setError] = useState<string | null>(null)
 
   const fetchProfile = useCallback(async () => {
-    if (!user) return
+    if (!userId) return
 
+    setLoading(true)
     try {
-      setLoading(true)
-
-      const { data, error: err } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('user_id', user.id)
-        .maybeSingle()
-
-      if (err) {
-        throw err
+      if (profileCache.has(userId)) {
+        setProfile(profileCache.get(userId) ?? null)
+        setError(null)
+        return
       }
 
-      setProfile(data as ProfileData | null)
+      setProfile(await loadProfile(userId))
       setError(null)
     } catch (err: any) {
-      const errorMessage = err?.message || (typeof err === 'string' ? err : 'Failed to fetch profile')
+      const errorMessage = err?.name === 'AbortError'
+        ? 'Profile loading timed out. Check your connection and try again.'
+        : err?.message || (typeof err === 'string' ? err : 'Failed to fetch your profile.')
       setError(errorMessage)
       console.error('Error fetching profile:', errorMessage, err)
     } finally {
       setLoading(false)
     }
-  }, [user])
+  }, [userId])
 
   useEffect(() => {
-    if (!user) {
+    if (!userId) {
+      setProfile(null)
+      setError(null)
       setLoading(false)
       return
     }
 
-    let isMounted = true
-    let timeoutId: NodeJS.Timeout
+    setProfile(null)
+    setError(null)
+    const listeners = profileListeners.get(userId) || new Set()
+    const listener = (nextProfile: ProfileData | null) => setProfile(nextProfile)
+    listeners.add(listener)
+    profileListeners.set(userId, listeners)
 
-    const fetchProfileData = async () => {
-      try {
-        setLoading(true)
-        console.log(`Fetching profile for user: ${user.id}`)
-
-        const { data, error: err } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('user_id', user.id)
-          .maybeSingle()
-
-        if (!isMounted) return
-
-        if (err) {
-          console.error('Supabase error fetching profile:', err)
-          throw err
-        }
-
-        console.log('Profile fetch successful:', data ? 'profile exists' : 'no profile found')
-        setProfile(data as ProfileData | null)
-        setError(null)
-      } catch (err: any) {
-        if (isMounted) {
-          const errorMessage = err?.message || (typeof err === 'string' ? err : 'Failed to fetch profile')
+    if (profileCache.has(userId)) {
+      setProfile(profileCache.get(userId) ?? null)
+      setError(null)
+      setLoading(false)
+    } else {
+      setLoading(true)
+      loadProfile(userId)
+        .then((nextProfile) => {
+          setProfile(nextProfile)
+          setError(null)
+        })
+        .catch((err: any) => {
+          const errorMessage = err?.name === 'AbortError'
+            ? 'Profile loading timed out. Check your connection and try again.'
+            : err?.message || (typeof err === 'string' ? err : 'Failed to fetch your profile.')
           setError(errorMessage)
           console.error('Error fetching profile:', errorMessage, err)
-        }
-      } finally {
-        if (isMounted) {
-          setLoading(false)
-        }
-      }
+        })
+        .finally(() => setLoading(false))
     }
-
-    // Set a 60-second timeout to prevent indefinite loading
-    // This is increased to accommodate slower reconnections and Supabase response times
-    timeoutId = setTimeout(() => {
-      if (isMounted) {
-        console.warn('Profile fetch timeout - proceeding without profile data')
-        setLoading(false)
-        // Don't set profile to null, keep any existing data
-      }
-    }, 60000)
-
-    fetchProfileData()
-      .then(() => {
-        if (isMounted) {
-          clearTimeout(timeoutId)
-        }
-      })
-      .catch(() => {
-        if (isMounted) {
-          clearTimeout(timeoutId)
-        }
-      })
 
     return () => {
-      isMounted = false
-      clearTimeout(timeoutId)
+      listeners.delete(listener)
+      if (listeners.size === 0) profileListeners.delete(userId)
     }
-  }, [user])
+  }, [userId])
 
   const createProfile = useCallback(
     async (data: Partial<ProfileData>) => {
@@ -167,12 +173,12 @@ export function useProfile() {
             .single()
 
           if (updateErr) throw updateErr
-          setProfile(updatedProfile as ProfileData)
+          publishProfile(user.id, updatedProfile as ProfileData)
           return updatedProfile as ProfileData
         }
 
         if (insertErr) throw insertErr
-        setProfile(newProfile as ProfileData)
+        publishProfile(user.id, newProfile as ProfileData)
         return newProfile as ProfileData
       } catch (err: any) {
         const errorMessage = err?.message || (typeof err === 'string' ? err : 'Failed to create profile')
@@ -196,7 +202,7 @@ export function useProfile() {
           .single()
 
         if (err) throw err
-        setProfile(updatedProfile as ProfileData)
+        publishProfile(user.id, updatedProfile as ProfileData)
         return updatedProfile as ProfileData
       } catch (err: any) {
         const errorMessage = err?.message || (typeof err === 'string' ? err : 'Failed to update profile')

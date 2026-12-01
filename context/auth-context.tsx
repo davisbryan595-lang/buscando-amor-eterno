@@ -8,6 +8,8 @@ interface AuthContextType {
   session: any | null
   loading: boolean
   isLoading: boolean
+  error: string | null
+  retryAuth: () => Promise<void>
   getSession: () => Promise<any>
   signUp: (email: string, password: string) => Promise<void>
   signIn: (email: string, password: string) => Promise<void>
@@ -21,6 +23,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<any | null>(null)
   const [session, setSession] = useState<any | null>(null)
   const [loading, setLoading] = useState(true)
+  const [authError, setAuthError] = useState<string | null>(null)
 
   useEffect(() => {
     let isMounted = true
@@ -48,12 +51,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (isMounted) {
           setSession(sessionData)
           setUser(sessionData?.user ?? null)
+          setAuthError(null)
         }
       } catch (error) {
         console.error('Error initializing auth:', error)
         if (isMounted) {
           setSession(null)
           setUser(null)
+          setAuthError('Unable to verify your session. Check your connection and try again.')
         }
       } finally {
         if (isMounted) {
@@ -65,7 +70,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // Fallback timeout in case getSession() hangs (e.g. network issue)
     timeoutId = setTimeout(() => {
       if (isMounted) {
-        console.warn('Auth initialization timeout - proceeding without session')
+        console.warn('Auth initialization timeout')
+        setAuthError('Session verification timed out. Check your connection and try again.')
         setLoading(false)
       }
     }, 8000)
@@ -87,6 +93,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         setSession(sessionData)
         setUser(sessionData?.user ?? null)
+        setAuthError(null)
 
         if ((event === 'SIGNED_IN' || event === 'USER_UPDATED') && sessionData?.user) {
           try {
@@ -213,6 +220,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // This will be handled in the useEffect when auth state changes
   }
 
+  const retryAuth = async () => {
+    setLoading(true)
+    setAuthError(null)
+    let timeoutId: ReturnType<typeof setTimeout>
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error('Session verification timed out')), 8000)
+      })
+      const sessionRequest = supabase.auth.getSession()
+      const { data: { session: currentSession }, error } = await Promise.race([sessionRequest, timeout])
+      if (error) throw error
+      setSession(currentSession)
+      setUser(currentSession?.user ?? null)
+    } catch (err) {
+      console.error('Error retrying session verification:', err)
+      setAuthError(err instanceof Error && err.message.includes('timed out')
+        ? 'Session verification timed out. Check your connection and try again.'
+        : 'Unable to verify your session. Check your connection and try again.')
+    } finally {
+      clearTimeout(timeoutId!)
+      setLoading(false)
+    }
+  }
+
   const getSession = async () => {
     try {
       const { data: { session: currentSession }, error } = await supabase.auth.getSession()
@@ -239,7 +270,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ user, session, loading, isLoading: loading, getSession, signUp, signIn, signOut, signInWithOAuth }}>
+    <AuthContext.Provider value={{ user, session, loading, isLoading: loading, error: authError, retryAuth, getSession, signUp, signIn, signOut, signInWithOAuth }}>
       {children}
     </AuthContext.Provider>
   )

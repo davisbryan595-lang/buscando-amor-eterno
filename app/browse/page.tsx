@@ -9,7 +9,6 @@ import { useAuth } from '@/context/auth-context'
 import { useProfileProtection } from '@/hooks/useProfileProtection'
 import { useBrowseProfiles } from '@/hooks/useBrowseProfiles'
 import { useProfile } from '@/hooks/useProfile'
-import { useNotifications } from '@/hooks/useNotifications'
 import { useUserProfile } from '@/hooks/useUserProfile'
 import { MutualPreferencesBadges } from '@/components/mutual-preferences-badges'
 import { Heart, X, Star, Info, Loader, AlertCircle, ExternalLink } from 'lucide-react'
@@ -18,12 +17,11 @@ import { toast } from 'sonner'
 
 export default function BrowsePage() {
   const router = useRouter()
-  const { user, loading: authLoading } = useAuth()
+  const { user, loading: authLoading, error: authError, retryAuth } = useAuth()
   // Protect this route - require complete profile
   const { isLoading } = useProfileProtection(true, '/onboarding')
-  const { profiles, loading: profilesLoading, error: profilesError, likeProfile, dislikeProfile, superLikeProfile, recordProfileView, dailyViewsRemaining, freeDailyProfileLimit, isPremium } = useBrowseProfiles()
-  const { profile } = useProfile()
-  const { notifications, dismissNotification } = useNotifications()
+  const { profiles, loading: profilesLoading, loadingMore, hasMoreProfiles, error: profilesError, fetchProfiles, loadMoreProfiles, likeProfile, dislikeProfile, superLikeProfile, recordProfileView, dailyViewsRemaining, freeDailyProfileLimit, isPremium } = useBrowseProfiles()
+  const { profile, error: profileError, fetchProfile } = useProfile()
 
   const [currentIndex, setCurrentIndex] = useState(0)
   const [showInfo, setShowInfo] = useState(false)
@@ -43,10 +41,33 @@ export default function BrowsePage() {
     if (currentProfile) recordProfileView(currentProfile.user_id)
   }, [currentProfile?.user_id, recordProfileView])
 
+  useEffect(() => {
+    if (profilesError || loadingMore || profilesLoading) return
+    const needsMoreCandidates = isPremium
+      ? profiles.length > 0 && currentIndex >= profiles.length - 2
+      : profiles.length < dailyViewsRemaining
+    if (needsMoreCandidates && hasMoreProfiles) void loadMoreProfiles()
+  }, [currentIndex, profiles.length, hasMoreProfiles, loadMoreProfiles, profilesError, loadingMore, profilesLoading, isPremium, dailyViewsRemaining])
+
   if (authLoading || isLoading || profilesLoading) {
     return (
       <main className="h-screen bg-background text-foreground flex items-center justify-center">
         <Loader className="animate-spin" size={40} />
+      </main>
+    )
+  }
+
+  if (authError) {
+    return (
+      <main className="min-h-screen bg-background text-foreground">
+        <div className="pt-24 pb-12 px-4 flex items-center justify-center min-h-[80vh]">
+          <div className="text-center max-w-md">
+            <AlertCircle className="w-16 h-16 text-rose-400 mx-auto mb-6" />
+            <h1 className="text-2xl font-playfair font-bold text-foreground mb-2">Unable to Verify Session</h1>
+            <p className="text-muted-foreground mb-6">{authError}</p>
+            <button onClick={() => void retryAuth()} className="px-8 py-3 bg-rose-700 text-white rounded-full hover:bg-rose-800 transition-colors">Try Again</button>
+          </div>
+        </div>
       </main>
     )
   }
@@ -86,7 +107,24 @@ export default function BrowsePage() {
     )
   }
 
-  if (profilesError) {
+  if (profileError) {
+    return (
+      <main className="min-h-screen bg-background text-foreground">
+        <Navigation />
+        <div className="pt-24 pb-12 px-4 flex items-center justify-center min-h-[80vh]">
+          <div className="text-center max-w-md">
+            <AlertCircle className="w-16 h-16 text-rose-400 mx-auto mb-6" />
+            <h1 className="text-2xl font-playfair font-bold text-foreground mb-2">Unable to Load Your Profile</h1>
+            <p className="text-muted-foreground mb-6">{profileError}</p>
+            <button onClick={() => void fetchProfile()} className="px-8 py-3 bg-rose-700 text-white rounded-full hover:bg-rose-800 transition-colors">Try Again</button>
+          </div>
+        </div>
+        <Footer />
+      </main>
+    )
+  }
+
+  if (profilesError && profiles.length === 0) {
     return (
       <main className="min-h-screen bg-background text-foreground">
         <Navigation />
@@ -98,7 +136,7 @@ export default function BrowsePage() {
             </h1>
             <p className="text-muted-foreground mb-6">{profilesError}</p>
             <button
-              onClick={() => window.location.reload()}
+              onClick={() => void fetchProfiles()}
               className="px-8 py-3 bg-rose-700 text-white rounded-full hover:bg-rose-800 transition-colors"
             >
               Try Again
@@ -110,7 +148,7 @@ export default function BrowsePage() {
     )
   }
 
-  const hasMoreProfiles = currentIndex < profiles.length - 1
+  const hasMoreCards = currentIndex < profiles.length - 1
 
   const handleSwipe = async (direction: 'left' | 'right' | 'super') => {
     if (!currentProfile || isActing) return
@@ -172,7 +210,32 @@ export default function BrowsePage() {
     setDragOffset(0)
   }
 
+  if (!currentProfile && profilesError && profiles.length > 0) {
+    return (
+      <main className="min-h-screen bg-background text-foreground">
+        <Navigation />
+        <div className="pt-24 pb-12 px-4 flex items-center justify-center min-h-[80vh]">
+          <div className="text-center max-w-md">
+            <AlertCircle className="w-16 h-16 text-rose-400 mx-auto mb-6" />
+            <h1 className="text-2xl font-playfair font-bold text-foreground mb-2">Unable to Load More Profiles</h1>
+            <p className="text-muted-foreground mb-6">{profilesError}</p>
+            <button onClick={() => void loadMoreProfiles()} className="px-8 py-3 bg-rose-700 text-white rounded-full hover:bg-rose-800 transition-colors">Try Again</button>
+          </div>
+        </div>
+        <Footer />
+      </main>
+    )
+  }
+
   if (!currentProfile) {
+    if (loadingMore) {
+      return (
+        <main className="h-screen bg-background text-foreground flex items-center justify-center">
+          <Loader className="animate-spin" size={40} />
+        </main>
+      )
+    }
+
     return (
       <main className="h-screen bg-background text-foreground flex flex-col">
         <Navigation />
@@ -390,7 +453,7 @@ export default function BrowsePage() {
             </div>
 
             {/* Next Card Preview */}
-            {hasMoreProfiles && (
+            {hasMoreCards && (
               <div className="absolute inset-0 rounded-3xl overflow-hidden shadow-xl -z-10 scale-95 translate-y-4 opacity-60 bg-white">
                 <Image
                   src={profiles[currentIndex + 1].photos?.[profiles[currentIndex + 1].main_photo_index || 0] || "/placeholder.svg"}
